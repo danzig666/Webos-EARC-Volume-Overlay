@@ -69,10 +69,12 @@ select **Enable**.
   usual change per press in each direction. “On repeats” applies only to
   repeated presses. A repeat average describes recent matching runs and may
   differ from the prediction when individual steps vary.
-- The table shows observed starting and ending levels. “Confirmed” means at
-  least two matching observations. “Seen once” is provisional. A dash means
-  there is no individual observation, even if an estimate is available.
-  Use the right arrow to reach **Previous**, **Next** and **Refresh**.
+- The map shows all starting levels from 0 to 100. The top bar is volume up
+  and the bottom bar is volume down. Green means at least two matching
+  observations, amber means seen once, and gray means no direct observation.
+  Press Right past the settings buttons to enter the map. Use the arrow keys
+  to inspect exact values, Down from the last row to refresh, and Back to
+  return to settings.
 - **Reset learning** clears stored steps for all soundbars.
 
 To uninstall, select **Disable** first, then remove the app.

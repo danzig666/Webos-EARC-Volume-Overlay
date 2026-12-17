@@ -6,14 +6,14 @@ let focused = null;
 for (const id of ['overlay', 'volume-fill', 'value', 'status', 'enable', 'disable', 'test', 'size-small', 'size-medium', 'size-large', 'reset-steps', 'check', 'result', 'result-title', 'result-detail']) {
   elements[id] = { id, style: {}, className: '', textContent: '', focus() { focused = id; document.activeElement = this; } };
 }
-for (const id of ['profile','page','prev','next','refresh','observations','empty','up-rule','down-rule','up-run','down-run']) {
+for (const id of ['profile','detail','refresh','observations','empty','up-rule','down-rule','up-run','down-run']) {
   elements[id] = {id, style:{}, setAttribute(k,v){this[k]=v;}, focus(){focused=id; document.activeElement=this;}};
 }
 function node() {
   return {children:[], appendChild(child){this.children.push(child);},
     set textContent(text){this.children=[]; this.text=text;}, get textContent(){return this.text;}};
 }
-elements.observations = node();
+Object.assign(elements.observations, node());
 const storage = new Map([['earc.overlaySize', 'medium']]);
 const listeners = {}, timers = new Map();
 let nextTimer = 0, activations = 0, closes = 0;
@@ -139,10 +139,8 @@ console.log('Overlay size tests passed');
 // Move from the size buttons to the learning panel and back.
 function arrow(keyCode) { listeners.keydown({ keyCode, preventDefault(){} }); }
 arrow(39); arrow(39);
-assert.equal(focused, 'prev');
-arrow(39);
-assert.equal(focused, 'next');
-arrow(37); arrow(37);
+assert.equal(focused, 'observations');
+arrow(461);
 assert.equal(focused, 'size-large');
 let snapshot = 'Polk_S4\nup repeat 2\ndown usual 2\nrun down 2 repeated\n' +
   '10 up 12 confirmed\n12 down 10 once\n12 up 14 confirmed\n14 up 16 once\n16 up 18 once\n18 up 20 once\n20 up 22 once';
@@ -153,20 +151,30 @@ assert.equal(elements.profile.textContent, 'Polk_S4');
 assert.equal(elements['up-rule'].textContent, '+2 on repeats');
 assert.equal(elements['down-rule'].textContent, '−2 per press');
 assert.match(elements['down-run'].textContent, /−2 · repeated/);
-assert.equal(elements.page.textContent, '1 / 2');
-assert.equal(elements.observations.children.length, 5);
-const cells = elements.observations.children[1].children;
-assert.equal(cells[0].textContent, '12');
-assert.equal(cells[1].textContent, '→ 14');
-assert.equal(cells[1].children[0].textContent, 'Confirmed');
-assert.equal(cells[2].children[0].textContent, 'Seen once');
-elements.next.onclick();
-assert.equal(elements.observations.children[0].children[0].textContent, '20');
-assert.equal(elements.next['aria-disabled'], 'true');
+const cells = elements.observations.children;
+assert.equal(cells.length, 101);
+cells.forEach((cell, n) => assert.equal(cell.textContent, String(n)));
+assert.equal(cells[12].children[0].className, 'confirmed');
+assert.equal(cells[12].children[1].className, 'once');
+assert.equal(cells[11].children[0].className, '');
+cells[12].onclick();
+assert.match(elements.detail.textContent, /From 12.*↑ 14 .confirmed.*↓ 10 .seen once/);
+arrow(40);
+assert.match(elements.detail.textContent, /From 32.*unknown/);
+cells[99].onclick();
+arrow(39);
+assert.match(elements.detail.textContent, /From 100/);
+arrow(40);
+assert.equal(focused, 'refresh');
+arrow(38);
+assert.equal(focused, 'observations');
+arrow(461);
+assert.equal(focused, 'size-large');
 snapshot = 'unknown\nup none 0\ndown none 0\nrun up 3 once';
 listeners.webOSRelaunch({detail:{volume:30}});
 listeners.webOSRelaunch({detail:{volume:33}});
 fire(1800);
+assert.equal(cells[12].children[0].className, '', 'refresh clears old profile marks');
 assert.equal(reads, 2, 'one refresh after rapid volume events');
 assert.match(elements.empty.textContent, /Only averages/);
 assert.equal(elements['up-rule'].textContent, 'No estimate yet');

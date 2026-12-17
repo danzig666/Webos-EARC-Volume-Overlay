@@ -1,37 +1,56 @@
 (function () {
   'use strict';
-  var page = 0, pageSize = 5, levels = [], previous = '', request = 0, timer;
+  var selected = 0, columns = 20, cells = [], observations = {}, previous = '', request = 0, timer;
   function el(id) { return document.getElementById(id); }
 
-  function renderPage() {
-    var count = Math.ceil(levels.length / pageSize);
-    page = Math.max(0, Math.min(page, count - 1));
-    el('page').textContent = count ? (page + 1) + ' / ' + count : '—';
-    el('prev').setAttribute('aria-disabled', page === 0 ? 'true' : 'false');
-    el('next').setAttribute('aria-disabled', page + 1 >= count ? 'true' : 'false');
-    var body = el('observations');
-    body.textContent = '';
-    levels.slice(page * pageSize, (page + 1) * pageSize).forEach(function (row) {
-      var tr = document.createElement('tr');
-      var start = document.createElement('th');
-      start.textContent = row.level;
-      tr.appendChild(start);
-      ['up', 'down'].forEach(function (dir) {
-        var cell = document.createElement('td'), step = row[dir];
-        if (step) {
-          cell.textContent = '→ ' + step.to;
-          var tag = document.createElement('span');
-          tag.className = step.state;
-          tag.textContent = step.state === 'confirmed' ? 'Confirmed' : 'Seen once';
-          cell.appendChild(tag);
-        } else {
-          cell.className = 'missing';
-          cell.textContent = '—';
-        }
-        tr.appendChild(cell);
-      });
-      body.appendChild(tr);
+  function describe(row, dir) {
+    var step = row[dir];
+    return step ? step.to + (step.state === 'confirmed' ? ' (confirmed)' : ' (seen once)') : 'unknown';
+  }
+
+  function select(level) {
+    if (level < 0 || level > 100) return;
+    if (cells[selected]) cells[selected].className = 'level';
+    selected = level;
+    cells[level].className = 'level active';
+    var row = observations[level] || {};
+    el('detail').textContent = 'From ' + level + '     ↑ ' + describe(row, 'up') + '     ↓ ' + describe(row, 'down');
+  }
+
+  function renderMap(byLevel, changeProfile) {
+    observations = byLevel;
+    var map = el('observations'), first = -1;
+    if (!cells.length) {
+      // Five rows of twenty, with 100 at the end of the last row.
+      for (var n = 0; n <= 100; n++) {
+        var cell = document.createElement('span');
+        cell.className = 'level';
+        cell.textContent = String(n);
+        cell.appendChild(document.createElement('i'));
+        cell.appendChild(document.createElement('i'));
+        cell.onclick = (function (level) {
+          return function () { map.focus(); select(level); };
+        }(n));
+        map.appendChild(cell);
+        cells.push(cell);
+      }
+    }
+    cells.forEach(function (cell, level) {
+      var row = byLevel[level] || {};
+      if ((row.up || row.down) && first < 0) first = level;
+      cell.children[0].className = row.up ? row.up.state : '';
+      cell.children[1].className = row.down ? row.down.state : '';
     });
+    select(changeProfile || first < 0 ? Math.max(0, first) : selected);
+  }
+
+  function move(key) {
+    if (key === 37 && selected > 0) select(selected - 1);
+    else if (key === 39) select(selected + 1);
+    else if (key === 38) select(selected === 100 ? 79 : selected - columns);
+    else if (key === 40 && selected < 80) select(selected + columns);
+    else return false;
+    return true;
   }
 
   function render(raw, message) {
@@ -52,10 +71,10 @@
       message = 'Learning data is incomplete. Select Refresh to try again.';
     }
     if (message) { byLevel = {}; rules = {}; runs = {}; profile = ''; }
-    if (previous !== profile) page = 0;
+    renderMap(byLevel, previous !== profile);
     previous = profile;
     el('profile').textContent = message ? '' : profile && profile !== 'unknown' ? profile : 'Soundbar unidentified';
-    levels = Object.keys(byLevel).sort(function (a,b) { return a-b; }).map(function (k) { return byLevel[k]; });
+    var levels = Object.keys(byLevel).map(function (k) { return byLevel[k]; });
     ['up','down'].forEach(function (dir) {
       var rule = rules[dir], run = runs[dir], sign = dir === 'up' ? '+' : '−';
       var hasLevels = levels.some(function (r) { return !!r[dir]; });
@@ -74,7 +93,7 @@
       'Only averages so far. Individual levels appear when the soundbar reports each step.' :
       'No steps learned yet. With the overlay enabled, press volume up or down on the TV remote.');
     el('empty').style.display = levels.length ? 'none' : 'block';
-    renderPage();
+    el('detail').style.display = levels.length ? 'block' : 'none';
   }
 
   // Read only the watcher's atomic snapshot. No profile name enters the command.
@@ -91,10 +110,9 @@
         raw === 'legacy' ? 'Saved steps found. Select Enable to start the updated watcher, then Refresh.' : '');
     });
   }
-  el('prev').onclick = function () { page--; renderPage(); };
-  el('next').onclick = function () { page++; renderPage(); };
   el('refresh').onclick = refresh;
   window.learning = {
+    move: move,
     refresh: refresh,
     afterVolume: function () {
       window.clearTimeout(timer);

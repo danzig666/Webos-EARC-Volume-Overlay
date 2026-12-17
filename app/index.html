@@ -31,12 +31,19 @@
         <div><h3>↑ Volume up</h3><strong id="up-rule">—</strong><p id="up-run"></p></div>
         <div><h3>↓ Volume down</h3><strong id="down-rule">—</strong><p id="down-run"></p></div>
       </div>
-      <table>
-        <thead><tr><th>From</th><th>Volume up</th><th>Volume down</th></tr></thead>
-        <tbody id="observations"></tbody>
-      </table>
-      <p id="empty">Reading learned steps…</p>
-      <div class="pager"><button id="prev">Previous</button><span id="page"></span><button id="next">Next</button><button id="refresh">Refresh</button></div>
+      <div class="legend">
+        <b>Starting level</b>
+        <span><i class="confirmed"></i>Confirmed</span>
+        <span><i class="once"></i>Seen once</span>
+        <span><i></i>Unknown</span>
+      </div>
+      <div class="map-key">Top bar ↑ Volume up &nbsp; · &nbsp; Bottom bar ↓ Volume down</div>
+      <div id="observations" tabindex="0" role="group" aria-label="Volume levels 0 to 100. Use the arrow keys to inspect a level." aria-describedby="detail"></div>
+      <div class="map-footer">
+        <p id="empty">Reading learned steps…</p>
+        <p id="detail" aria-live="polite"></p>
+        <button id="refresh">Refresh</button>
+      </div>
     </section>
   </div>
 </main>
@@ -127,24 +134,30 @@ rootExec(earcCompat.endCommand(start),function(error2,output2){checking=false;if
 }())
 })
 };
-var rows=[['enable','disable'],['size-small','size-medium','size-large'],['test','check'],['reset-steps'],['prev','next','refresh']];
+var rows=[['enable','disable'],['size-small','size-medium','size-large'],['test','check'],['reset-steps'],['observations'],['refresh']];
 function focusAt(row,column){var ids=rows[row];document.getElementById(ids[Math.max(0,Math.min(ids.length-1,column))]).focus()}
 var lastControl=0;
 document.addEventListener('keydown',function(event){
   if(document.body.className!=='setup-mode')return;
   var key=event.keyCode;
-  if(key===461||key===27){event.preventDefault();clearOverlayTimers();window.close();return}
   var id=document.activeElement&&document.activeElement.id,row=-1,column=-1;
   for(var r=0;r<rows.length;r++){var c=rows[r].indexOf(id);if(c!==-1){row=r;column=c}}
+  var mapRow=rows.length-2;
+  if(key===461||key===27){
+    event.preventDefault();
+    if(row>=mapRow)focusAt(lastControl,rows[lastControl].length-1);
+    else {clearOverlayTimers();window.close()}
+    return
+  }
   if(row<0)return;
-  var pager=rows.length-1;
+  if(id==='observations' && window.learning.move(key)){event.preventDefault();return}
   if(key===37&&column>0)focusAt(row,column-1);
-  else if(key===37&&row===pager)focusAt(lastControl,rows[lastControl].length-1);
+  else if(key===37&&row>=mapRow)focusAt(lastControl,rows[lastControl].length-1);
   else if(key===39&&column<rows[row].length-1)focusAt(row,column+1);
-  else if(key===39&&row<pager){lastControl=row;focusAt(pager,0)}
-  else if(key===38&&row===pager)focusAt(lastControl,rows[lastControl].length-1);
+  else if(key===39&&row<mapRow){lastControl=row;focusAt(mapRow,0)}
+  else if(key===40&&row===mapRow)focusAt(mapRow+1,0);
   else if(key===38&&row>0)focusAt(row-1,column);
-  else if(key===40&&row<pager-1)focusAt(row+1,row===0?rows[1].indexOf('size-'+overlaySize):column);
+  else if(key===40&&row<mapRow-1)focusAt(row+1,row===0?rows[1].indexOf('size-'+overlaySize):column);
   else return;
   event.preventDefault()
 });

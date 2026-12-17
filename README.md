@@ -65,8 +65,15 @@ select **Enable**.
 - **Check compatibility:** press volume up and down during the countdown; it
   tells you whether your soundbar reports its level.
 - **Overlay size:** Small, Medium or Large.
-- **Reset learning:** forgets the learned volume steps, for example after a
-  soundbar firmware update.
+- **Learned volume steps** shows the watcher's soundbar profile and the
+  usual change per press in each direction. “On repeats” applies only to
+  repeated presses. A repeat average describes recent matching runs and may
+  differ from the prediction when individual steps vary.
+- The table shows observed starting and ending levels. “Confirmed” means at
+  least two matching observations. “Seen once” is provisional. A dash means
+  there is no individual observation, even if an estimate is available.
+  Use the right arrow to reach **Previous**, **Next** and **Refresh**.
+- **Reset learning** clears stored steps for all soundbars.
 
 To uninstall, select **Disable** first, then remove the app.
 

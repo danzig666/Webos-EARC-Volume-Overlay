@@ -163,6 +163,33 @@ impl Steps {
         }
     }
 
+    /// The setup screen uses the predictor's own thresholds. Keep run
+    /// estimates separate from observations at individual starting levels.
+    pub fn display_text(&self) -> String {
+        let mut out = String::new();
+        for (dir, label) in [(Dir::Up, "up"), (Dir::Down, "down")] {
+            let rule = match self.uniform_step(dir) {
+                Some(step) => format!("usual {}", step),
+                None => match self.repeat_step(dir) {
+                    Some(step) => format!("repeat {}", step),
+                    None => "none 0".to_string(),
+                },
+            };
+            out.push_str(&format!("{} {}\n", label, rule));
+        }
+        for ((level, dir), entry) in &self.entries {
+            let label = if *dir == Dir::Up { "up" } else { "down" };
+            let state = if entry.hits >= CONFIRMED { "confirmed" } else { "once" };
+            out.push_str(&format!("{} {} {} {}\n", level, label, entry.next, state));
+        }
+        for (dir, (step, hits)) in &self.runs {
+            let label = if *dir == Dir::Up { "up" } else { "down" };
+            let state = if *hits >= CONFIRMED { "repeated" } else { "once" };
+            out.push_str(&format!("run {} {} {}\n", label, step, state));
+        }
+        out
+    }
+
     /// One line per step: `level up|down next hits`.
     pub fn to_text(&self) -> String {
         let mut out = String::new();
@@ -325,5 +352,15 @@ mod tests {
         assert_eq!(s.len(), 2);
         assert_eq!(s.predict(0, Dir::Down), Some(0));
         assert_eq!(s.predict(100, Dir::Up), Some(100));
+    }
+
+    #[test]
+    fn setup_distinguishes_rules_from_observations() {
+        let mut steps = Steps::from_text("10 up 12 3\n12 up 14 2\n14 up 16 1\nrun down 2 2");
+        assert_eq!(steps.display_text(),
+            "up repeat 2\ndown usual 2\n10 up 12 confirmed\n12 up 14 confirmed\n14 up 16 once\nrun down 2 repeated\n");
+        steps.confirm(20, Dir::Down, 19);
+        assert!(steps.display_text().contains("down none 0\n"));
+        assert!(steps.display_text().contains("run down 2 repeated"));
     }
 }

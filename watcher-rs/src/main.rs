@@ -237,6 +237,25 @@ fn save_steps(name: Option<learn::Name>, steps: &learn::Steps) {
     }
 }
 
+/// Publish a consistent view of the selected profile, even when identification
+/// changes without a new observation. Reset removes this file with the steps.
+fn publish_learning(engine: &Engine) {
+    let path = format!("{}/display", STEPS_DIR);
+    let name = engine.soundbar();
+    let profile = name.as_ref().map_or("unknown", |n| n.as_str());
+    let text = format!("{}\n{}", profile, engine.steps().display_text());
+    if std::fs::read_to_string(&path).ok().as_ref() == Some(&text) {
+        return;
+    }
+    let tmp = format!("{}.tmp", path);
+    if std::fs::create_dir_all(STEPS_DIR)
+        .and_then(|_| std::fs::write(&tmp, text))
+        .and_then(|_| std::fs::rename(&tmp, &path)).is_err()
+    {
+        debug("could not update learning display");
+    }
+}
+
 /// Switches the engine to a soundbar's learned steps.
 fn use_soundbar(engine: &mut Engine, name: learn::Name) {
     if engine.soundbar() == Some(name) {
@@ -248,6 +267,7 @@ fn use_soundbar(engine: &mut Engine, name: learn::Name) {
     if engine.take_steps_dirty() {
         save_steps(Some(name), engine.steps());
     }
+    publish_learning(engine);
 }
 
 fn main() {
@@ -278,6 +298,9 @@ fn main() {
         .and_then(|t| learn::Name::new(&t, !t.starts_with("vendor-")))
     {
         use_soundbar(&mut engine, name);
+    } else {
+        // Do not display a previous session's unidentified profile as active.
+        publish_learning(&engine);
     }
     loop {
         let wait = engine.next_deadline(Instant::now()).unwrap_or(Duration::from_secs(3600));
@@ -303,6 +326,7 @@ fn main() {
         poller.set_starved(engine.starved());
         if engine.take_steps_dirty() {
             save_steps(engine.soundbar(), engine.steps());
+            publish_learning(&engine);
         }
         if let Some(show) = result {
             debug(&format!("show {:?}", show));

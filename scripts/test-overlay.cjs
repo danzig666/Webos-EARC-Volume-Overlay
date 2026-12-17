@@ -6,6 +6,14 @@ let focused = null;
 for (const id of ['overlay', 'volume-fill', 'value', 'status', 'enable', 'disable', 'test', 'size-small', 'size-medium', 'size-large', 'reset-steps', 'check', 'result', 'result-title', 'result-detail']) {
   elements[id] = { id, style: {}, className: '', textContent: '', focus() { focused = id; document.activeElement = this; } };
 }
+for (const id of ['profile','page','prev','next','refresh','observations','empty','up-rule','down-rule','up-run','down-run']) {
+  elements[id] = {id, style:{}, setAttribute(k,v){this[k]=v;}, focus(){focused=id; document.activeElement=this;}};
+}
+function node() {
+  return {children:[], appendChild(child){this.children.push(child);},
+    set textContent(text){this.children=[]; this.text=text;}, get textContent(){return this.text;}};
+}
+elements.observations = node();
 const storage = new Map([['earc.overlaySize', 'medium']]);
 const listeners = {}, timers = new Map();
 let nextTimer = 0, activations = 0, closes = 0;
@@ -18,11 +26,12 @@ const window = {
   clearTimeout(id) { timers.delete(id); }, close() { closes++; }
 };
 const document = {
-  body: { className: '' }, getElementById(id) { return elements[id]; },
+  createElement: node, body: { className: '' }, getElementById(id) { return elements[id]; },
   addEventListener(name, fn) { listeners[name] = fn; }
 };
 const html = fs.readFileSync('app/index.html', 'utf8');
 const script = html.match(/<script>\s*([\s\S]*?)<\/script>/)[1];
+vm.runInNewContext(fs.readFileSync('app/learning.js','utf8'), {window,document});
 vm.runInNewContext(script, { window, document, PalmSystem: window.PalmSystem });
 function fire(ms) {
   for (const [id, timer] of [...timers]) if (timer.ms === ms) {
@@ -102,6 +111,7 @@ assert.deepEqual(keyMasks.at(-1), ['KeyMaskDefault']);
 console.log('Overlay lifecycle tests passed');
 
 // Overlay size setting: choosing a size saves it, applies it and previews it.
+document.hidden = false;
 window.PalmSystem.launchParams = {};
 window.webOSRelaunch();
 assert.equal(document.body.className, 'setup-mode');
@@ -126,6 +136,49 @@ listeners.keydown({ keyCode: 39, preventDefault() {} });
 assert.equal(focused, 'size-medium');
 console.log('Overlay size tests passed');
 
+// Move from the size buttons to the learning panel and back.
+function arrow(keyCode) { listeners.keydown({ keyCode, preventDefault(){} }); }
+arrow(39); arrow(39);
+assert.equal(focused, 'prev');
+arrow(39);
+assert.equal(focused, 'next');
+arrow(37); arrow(37);
+assert.equal(focused, 'size-large');
+let snapshot = 'Polk_S4\nup repeat 2\ndown usual 2\nrun down 2 repeated\n' +
+  '10 up 12 confirmed\n12 down 10 once\n12 up 14 confirmed\n14 up 16 once\n16 up 18 once\n18 up 20 once\n20 up 22 once';
+let reads = 0;
+window.earcRootExec = (cmd, cb) => { reads++; cb(null,snapshot); };
+elements.refresh.onclick();
+assert.equal(elements.profile.textContent, 'Polk_S4');
+assert.equal(elements['up-rule'].textContent, '+2 on repeats');
+assert.equal(elements['down-rule'].textContent, '−2 per press');
+assert.match(elements['down-run'].textContent, /−2 · repeated/);
+assert.equal(elements.page.textContent, '1 / 2');
+assert.equal(elements.observations.children.length, 5);
+const cells = elements.observations.children[1].children;
+assert.equal(cells[0].textContent, '12');
+assert.equal(cells[1].textContent, '→ 14');
+assert.equal(cells[1].children[0].textContent, 'Confirmed');
+assert.equal(cells[2].children[0].textContent, 'Seen once');
+elements.next.onclick();
+assert.equal(elements.observations.children[0].children[0].textContent, '20');
+assert.equal(elements.next['aria-disabled'], 'true');
+snapshot = 'unknown\nup none 0\ndown none 0\nrun up 3 once';
+listeners.webOSRelaunch({detail:{volume:30}});
+listeners.webOSRelaunch({detail:{volume:33}});
+fire(1800);
+assert.equal(reads, 2, 'one refresh after rapid volume events');
+assert.match(elements.empty.textContent, /Only averages/);
+assert.equal(elements['up-rule'].textContent, 'No estimate yet');
+assert.match(elements['up-run'].textContent, /seen once/);
+window.earcRootExec = (cmd, cb) => cb(new Error('unavailable'));
+elements.refresh.onclick();
+assert.match(elements.empty.textContent, /Could not read/);
+let late;
+window.earcRootExec = (cmd, cb) => {late=cb;};
+elements.refresh.onclick();
+console.log('Learning display tests passed');
+
 // Reset learning: runs the reset command and reports success.
 {
   let sent = null;
@@ -134,5 +187,7 @@ console.log('Overlay size tests passed');
   assert.match(sent, /rm -rf "\/var\/lib\/earc-volume-steps"/);
   assert.ok(sent.indexOf('kill') < sent.indexOf('rm -rf "/var/lib/earc-volume-steps"'), 'watcher stops before deleting');
   assert.match(elements.status.textContent, /cleared/);
+  late(null,snapshot);
+  assert.match(elements.empty.textContent, /No steps learned/, 'a stale response cannot undo reset');
   console.log('Reset learning tests passed');
 }

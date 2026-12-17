@@ -23,9 +23,18 @@ struct Entry {
     hits: u8,
 }
 
+/// A repeated level only establishes a step at the corresponding limit.
+fn valid_step(level: u8, dir: Dir, next: u8) -> bool {
+    match dir {
+        Dir::Up => next > level || (level == 100 && next == 100),
+        Dir::Down => next < level || (level == 0 && next == 0),
+    }
+}
+
 /// What a confirmation did to the table.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
+    Ignored,
     /// Matched what was learned (or was new); `changed` is true when the table changed.
     Agreed { changed: bool },
     /// Contradicted a learned step; the step was replaced by the new value.
@@ -35,32 +44,59 @@ pub enum Outcome {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Steps {
     entries: BTreeMap<(u8, Dir), Entry>,
+    // Direction -> (step size, independent runs). Never fabricate exact entries.
+    runs: BTreeMap<Dir, (u8, u8)>,
 }
 
 impl Steps {
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.entries.is_empty() && self.runs.is_empty()
     }
 
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.entries.len() + self.runs.len()
     }
 
     /// The predicted level after a press: the learned step from this level once
     /// confirmed enough, or else the soundbar's uniform step size if it has one.
     pub fn predict(&self, level: u8, dir: Dir) -> Option<u8> {
-        if let Some(e) = self.entries.get(&(level, dir)) {
-            return (e.hits >= CONFIRMED).then_some(e.next);
+        self.predict_press(level, dir, false)
+    }
+
+    pub fn predict_press(&self, level: u8, dir: Dir, repeating: bool) -> Option<u8> {
+        let entry = self.entries.get(&(level, dir));
+        if let Some(e) = entry.filter(|e| e.hits >= CONFIRMED) {
+            return Some(e.next);
         }
-        let step = self.uniform_step(dir)? as i16;
+        let step = self.uniform_step(dir).or_else(|| {
+            if repeating { self.repeat_step(dir) } else { None }
+        })? as i16;
         let next = level as i16 + if dir == Dir::Up { step } else { -step };
-        Some(next.clamp(0, 100) as u8)
+        let predicted = next.clamp(0, 100) as u8;
+        // A single observation can veto the uniform guess, but agreeing
+        // with it should not make a previously predictable level go dark.
+        entry.is_none_or(|e| e.next == predicted).then_some(predicted)
+    }
+
+    /// While a key repeats, allow a shorter history if two adjacent,
+    /// confirmed steps agree and no other observation contradicts them.
+    fn repeat_step(&self, dir: Dir) -> Option<u8> {
+        let step = self.consistent_step(dir, 2)?;
+        self.entries.iter().any(|((_, d), e)| {
+            *d == dir && e.hits >= CONFIRMED &&
+                self.entries.get(&(e.next, dir)).is_some_and(|next| next.hits >= CONFIRMED
+                    && next.next.abs_diff(e.next) == step)
+        }).then_some(step)
     }
 
     /// The step size when every learned step in this direction has the same
     /// size and enough of them are confirmed. Steps ending at 0 or 100 are
     /// left out, since the limit may have cut them short.
     pub fn uniform_step(&self, dir: Dir) -> Option<u8> {
+        self.consistent_step(dir, UNIFORM_AFTER)
+    }
+
+    fn consistent_step(&self, dir: Dir, minimum: usize) -> Option<u8> {
         let mut size = None;
         let mut confirmed = 0;
         for ((level, d), e) in &self.entries {
@@ -76,11 +112,30 @@ impl Steps {
                 confirmed += 1;
             }
         }
-        size.filter(|_| confirmed >= UNIFORM_AFTER)
+        if confirmed >= minimum {
+            return size;
+        }
+        let &(step, hits) = self.runs.get(&dir)?;
+        (hits >= CONFIRMED && size.is_none_or(|s| s == step)).then_some(step)
+    }
+
+    /// A combined report only gives an average. Require independent runs
+    /// and keep this weaker evidence separate from directly observed steps.
+    pub fn record_run(&mut self, dir: Dir, step: u8) -> bool {
+        let old = self.runs.get(&dir).copied();
+        let hits = match old {
+            Some((prev, n)) if prev == step => (n + 1).min(MAX_HITS),
+            _ => 1,
+        };
+        self.runs.insert(dir, (step, hits));
+        old != Some((step, hits))
     }
 
     /// Records what the soundbar actually reported after a single press from `level`.
     pub fn confirm(&mut self, level: u8, dir: Dir, actual: u8) -> Outcome {
+        if !valid_step(level, dir, actual) {
+            return Outcome::Ignored;
+        }
         match self.entries.get_mut(&(level, dir)) {
             Some(e) if e.next == actual => {
                 let changed = e.hits < MAX_HITS;
@@ -100,6 +155,9 @@ impl Steps {
 
     /// Adds entries from `other` that this table does not have yet.
     pub fn merge_missing(&mut self, other: &Steps) {
+        for (k, v) in &other.runs {
+            self.runs.entry(*k).or_insert(*v);
+        }
         for (k, v) in &other.entries {
             self.entries.entry(*k).or_insert(*v);
         }
@@ -111,6 +169,10 @@ impl Steps {
         for ((level, dir), e) in &self.entries {
             let d = if *dir == Dir::Up { "up" } else { "down" };
             out.push_str(&format!("{} {} {} {}\n", level, d, e.next, e.hits));
+        }
+        for (dir, (step, hits)) in &self.runs {
+            let d = if *dir == Dir::Up { "up" } else { "down" };
+            out.push_str(&format!("run {} {} {}\n", d, step, hits));
         }
         out
     }
@@ -128,10 +190,16 @@ impl Steps {
                 "down" => Dir::Down,
                 _ => continue,
             };
+            if f[0] == "run" {
+                if let (Ok(step @ 1..=49), Ok(hits @ 1..=MAX_HITS)) = (f[2].parse::<u8>(), f[3].parse::<u8>()) {
+                    steps.runs.insert(dir, (step, hits));
+                }
+                continue;
+            }
             let (Ok(level), Ok(next), Ok(hits)) = (f[0].parse::<u8>(), f[2].parse::<u8>(), f[3].parse::<u8>()) else {
                 continue;
             };
-            if level > 100 || next > 100 || hits == 0 {
+            if level > 100 || next > 100 || hits == 0 || !valid_step(level, dir, next) {
                 continue;
             }
             steps.entries.insert((level, dir), Entry { next, hits: hits.min(MAX_HITS) });
@@ -237,5 +305,25 @@ mod tests {
         s.confirm(30, Dir::Up, 31);
         assert_eq!(s.predict(40, Dir::Up), None);
         assert_eq!(s.predict(10, Dir::Up), Some(12), "confirmed steps are still used");
+    }
+
+    #[test]
+    fn one_matching_report_keeps_uniform_prediction() {
+        let mut s = Steps::from_text("10 up 12 2\n12 up 14 2\n14 up 16 2\n16 up 18 2");
+        assert_eq!(s.predict(40, Dir::Up), Some(42));
+        s.confirm(40, Dir::Up, 42);
+        assert_eq!(s.predict(40, Dir::Up), Some(42));
+        // A report at the limit is excluded from uniform_step, but it
+        // still vetoes a conflicting prediction for this particular level.
+        s.confirm(95, Dir::Up, 100);
+        assert_eq!(s.predict(95, Dir::Up), None);
+    }
+
+    #[test]
+    fn invalid_saved_steps_do_not_affect_predictions() {
+        let s = Steps::from_text("20 up 20 2\n20 down 23 2\n0 down 0 2\n100 up 100 2");
+        assert_eq!(s.len(), 2);
+        assert_eq!(s.predict(0, Dir::Down), Some(0));
+        assert_eq!(s.predict(100, Dir::Up), Some(100));
     }
 }

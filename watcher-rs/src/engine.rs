@@ -40,6 +40,49 @@ struct Press {
     predicted: Option<u8>,
 }
 
+/// A run can receive one report per key or a single cumulative reply.
+/// Keep observations until the mapping is clear or the reply window closes.
+struct Run {
+    start: u8,
+    dir: Dir,
+    count: usize,
+    reports: Vec<u8>,
+    incomplete: bool,
+}
+
+impl Run {
+    fn learn(self, steps: &mut Steps) -> bool {
+        let Some(&end) = self.reports.last() else { return false };
+        if self.reports.len() == self.count {
+            let mut from = self.start;
+            let mut changed = false;
+            let step = from.abs_diff(self.reports[0]);
+            let mut uniform = end != 0 && end != 100;
+            for actual in self.reports {
+                uniform &= from.abs_diff(actual) == step;
+                changed |= matches!(steps.confirm(from, self.dir, actual),
+                    Outcome::Contradicted | Outcome::Agreed { changed: true });
+                from = actual;
+            }
+            if uniform {
+                changed |= steps.record_run(self.dir, step);
+            }
+            return changed;
+        }
+        // Never divide a clipped change or a known partial reply by all
+        // presses. Intermediate reports must lie on the same step grid.
+        let distance = self.start.abs_diff(end) as usize;
+        if self.incomplete || end == 0 || end == 100 || !distance.is_multiple_of(self.count) {
+            return false;
+        }
+        let step = (distance / self.count) as u8;
+        if step == 0 || self.reports.iter().any(|v| !self.start.abs_diff(*v).is_multiple_of(step)) {
+            return false;
+        }
+        steps.record_run(self.dir, step)
+    }
+}
+
 #[derive(Default)]
 pub struct Engine {
     arc: Option<bool>,
@@ -59,6 +102,7 @@ pub struct Engine {
     last_polled: Option<u8>,
     /// Presses sent to the soundbar and not answered yet, oldest first.
     presses: Vec<Press>,
+    run: Option<Run>,
     /// Learned volume steps of the current soundbar.
     steps: Steps,
     soundbar: Option<Name>,
@@ -123,8 +167,19 @@ impl Engine {
         }
         self.soundbar = Some(name);
         self.steps = loaded;
+        self.clear_presses();
+    }
+
+    fn clear_presses(&mut self) {
+        self.run = None;
         self.presses.clear();
         self.virtual_level = self.volume;
+    }
+
+    fn finish_run(&mut self) {
+        if let Some(run) = self.run.take() {
+            self.steps_dirty |= run.learn(&mut self.steps);
+        }
     }
 
     /// A volume or mute key was pressed: show the learned next level at once,
@@ -135,7 +190,7 @@ impl Engine {
         }
         self.awaiting = Some(now);
         if self.starved() {
-            self.presses.clear();
+            self.clear_presses();
             return None;
         }
         let dir = match key {
@@ -146,12 +201,36 @@ impl Engine {
         let from = if self.presses.is_empty() { self.volume } else { self.virtual_level };
         let from_confirmed = self.presses.is_empty() && self.volume.is_some() && !self.volume_stale;
         let predicted = match (from, dir) {
-            (Some(level), Some(d)) if !self.mute => self.steps.predict(level, d),
+            (Some(level), Some(d)) if !self.mute => {
+                if self.presses.last().is_some_and(|p| p.dir == dir) {
+                    self.steps.predict_press(level, d, true)
+                } else {
+                    self.steps.predict(level, d)
+                }
+            }
             _ => None,
         };
-        if self.presses.len() < 16 {
-            self.presses.push(Press { from, from_confirmed, dir, predicted });
+        // A monotonic run cannot traverse more than 100 distinct levels.
+        // On overflow keep following the display, but stop inferring steps.
+        if self.presses.len() >= 101 {
+            self.clear_presses();
+            self.volume_stale = true;
         }
+        if let Some(run) = &mut self.run {
+            if dir == Some(run.dir) && run.count < 101 {
+                run.count += 1;
+                run.incomplete = true;
+            } else {
+                self.run = None;
+            }
+        } else if let [first] = self.presses.as_slice() {
+            if first.from_confirmed && first.dir == dir && !self.mute {
+                if let (Some(start), Some(dir)) = (first.from, dir) {
+                    self.run = Some(Run { start, dir, count: 2, reports: Vec::new(), incomplete: false });
+                }
+            }
+        }
+        self.presses.push(Press { from, from_confirmed, dir, predicted });
         self.virtual_level = predicted;
         if let Some(volume) = predicted {
             self.last_pending_show = None;
@@ -179,7 +258,11 @@ impl Engine {
                         p.from_confirmed = false;
                     }
                 }
-                if let Some(true) = self.answer(volume, mute) {
+                let answer = self.answer(volume, mute);
+                if !self.presses.is_empty() {
+                    self.awaiting = Some(now);
+                }
+                if answer == Some(true) {
                     // The level shown in advance was right; nothing to update.
                     if self.presses.is_empty() {
                         self.awaiting = None;
@@ -190,8 +273,11 @@ impl Engine {
                 let changed = self.volume.is_some_and(|v| v != volume) || (self.volume.is_some() && self.mute != mute);
                 self.volume = Some(volume);
                 self.mute = mute;
-                let asked = self.awaiting.take().is_some_and(|t| now.duration_since(t) < REPLY_WAIT);
+                let asked = self.awaiting.is_some_and(|t| now.duration_since(t) < REPLY_WAIT);
                 self.last_pending_show = None;
+                if self.presses.is_empty() {
+                    self.awaiting = None;
+                }
                 if self.allowed() && (asked || (changed && !self.quiet(now))) {
                     Some(Show { volume, mute, pending: false })
                 } else {
@@ -211,6 +297,7 @@ impl Engine {
                     // A key press may still be on its way; tick() finalises it.
                     return None;
                 }
+                self.clear_presses();
                 self.volume = Some(volume);
                 self.silent = 0;
                 let asked = self.awaiting.take().is_some_and(|t| now.duration_since(t) < REPLY_WAIT);
@@ -246,7 +333,7 @@ impl Engine {
                 if !arc {
                     self.awaiting = None;
                     self.last_pending_show = None;
-                    self.presses.clear();
+                    self.clear_presses();
                 }
                 None
             }
@@ -269,14 +356,22 @@ impl Engine {
         }
         self.awaiting = None;
         self.last_pending_show = None;
+        if self.run.as_ref().is_some_and(|r| !r.reports.is_empty()) {
+            // A combined answer can only be distinguished from the first
+            // of several replies after the soundbar has gone quiet.
+            let correct = self.virtual_level.is_some() && self.virtual_level != self.volume;
+            self.volume_stale = self.run.as_ref().is_some_and(|r| r.incomplete);
+            self.finish_run();
+            self.clear_presses();
+            return correct.then_some(Show { volume: self.volume?, mute: self.mute, pending: false });
+        }
         self.unanswered = self.unanswered.saturating_add(1);
         self.silent = self.silent.saturating_add(1);
         let predicted_shown = self.presses.iter().any(|p| p.predicted.is_some());
         if !self.presses.is_empty() {
             self.volume_stale = true;
         }
-        self.presses.clear();
-        self.virtual_level = self.volume;
+        self.clear_presses();
         if !self.allowed() || self.starved() || predicted_shown {
             // A level shown in advance stays on screen as it was; no newer
             // confirmed value exists to replace it with.
@@ -296,11 +391,28 @@ impl Engine {
         }
         let single = self.presses.len() == 1;
         let first = self.presses[0];
-        // Learn only from one isolated press that started at a confirmed level;
-        // held keys may get one combined answer for several presses.
+        if let Some(run) = &mut self.run {
+            let last = run.reports.last().copied().unwrap_or(run.start);
+            if !mute && !self.mute && volume == last && volume != 0 && volume != 100 {
+                // A duplicate status does not consume another key.
+                return Some(true);
+            }
+            let forward = match run.dir {
+                Dir::Up => volume > last,
+                Dir::Down => volume < last,
+            };
+            if mute || self.mute || !forward {
+                self.run = None;
+            } else {
+                run.incomplete = false;
+                run.reports.push(volume);
+            }
+        }
+        // Isolated presses have an unambiguous starting level.
         if single && first.from_confirmed && !mute && !self.mute {
             if let (Some(from), Some(dir)) = (first.from, first.dir) {
                 match self.steps.confirm(from, dir, volume) {
+                    Outcome::Ignored => {}
                     Outcome::Agreed { changed } => self.steps_dirty |= changed,
                     Outcome::Contradicted => {
                         self.steps_dirty = true;
@@ -315,15 +427,41 @@ impl Engine {
         // A report matching one of the predictions answers every press up to it.
         if let Some(i) = self.presses.iter().position(|p| p.predicted == Some(volume)) {
             if mute == self.mute {
+                let displayed = self.virtual_level.is_some();
+                // Several presses can end at the same volume at a limit.
+                let i = if self.run.is_some() && (volume == 0 || volume == 100) {
+                    self.presses.iter().rposition(|p| p.predicted == Some(volume)).unwrap_or(i)
+                } else {
+                    i
+                };
                 self.presses.drain(..=i);
+                if let Some(run) = &mut self.run {
+                    run.incomplete = !self.presses.is_empty();
+                }
                 if self.presses.is_empty() {
+                    self.finish_run();
                     self.virtual_level = Some(volume);
                 }
-                self.volume = Some(volume);
-                return Some(true);
+                if displayed {
+                    self.volume = Some(volume);
+                }
+                return Some(displayed);
             }
         }
-        self.presses.clear();
+        if self.run.is_some() {
+            // Unpredicted reply: consume at least one key. Keep the rest
+            // available for delayed reports without guessing their levels.
+            self.presses.remove(0);
+            for p in &mut self.presses {
+                p.predicted = None;
+            }
+            self.virtual_level = None;
+            if !self.presses.is_empty() {
+                return Some(false);
+            }
+            self.finish_run();
+        }
+        self.clear_presses();
         self.virtual_level = Some(volume);
         Some(false)
     }
@@ -566,7 +704,7 @@ mod tests {
     }
 
     #[test]
-    fn held_key_chains_predictions_without_learning() {
+    fn held_key_extends_two_matching_steps_and_records_one_run() {
         let t0 = Instant::now();
         let mut e = learned(t0);
         // Also learn 16 -> 18.
@@ -584,12 +722,12 @@ mod tests {
         let t = ms(t0, 40000);
         assert_eq!(e.handle(Event::Key(Key::VolumeUp), t).map(|s| s.volume), Some(16));
         assert_eq!(e.handle(Event::Key(Key::VolumeUp), ms(t, 200)).map(|s| s.volume), Some(18));
-        // From 18 nothing is learned: the third press shows 18 dimmed.
-        assert_eq!(e.handle(Event::Key(Key::VolumeUp), ms(t, 400)), Some(Show { volume: 18, mute: false, pending: true }));
+        // Extend the two adjacent +2 steps during the hold.
+        assert_eq!(e.handle(Event::Key(Key::VolumeUp), ms(t, 400)), Some(Show { volume: 20, mute: false, pending: false }));
         e.take_steps_dirty();
-        // One combined answer for all three presses: shown, and nothing is learned from it.
-        assert_eq!(e.handle(Event::Report { volume: 20, mute: false }, ms(t, 900)).map(|s| s.volume), Some(20));
-        assert!(!e.take_steps_dirty());
+        assert_eq!(e.handle(Event::Report { volume: 20, mute: false }, ms(t, 900)), None);
+        assert!(e.take_steps_dirty());
+        assert_eq!(e.steps().predict(18, Dir::Up), None, "one run is insufficient");
     }
 
     #[test]
@@ -645,5 +783,128 @@ mod tests {
         e.handle(Event::Report { volume: 6, mute: false }, ms(t, 6600));
         assert_eq!(e.steps().len(), 1);
     }
-}
 
+    #[test]
+    fn unrelated_reports_update_display_without_replacing_learned_steps() {
+        for actual in [14, 12] {
+            let t0 = Instant::now();
+            let mut e = learned(t0);
+            let t = ms(t0, 20000);
+            e.handle(Event::Key(Key::VolumeUp), t);
+            let shown = e.handle(Event::Report { volume: actual, mute: false }, ms(t, 600));
+            assert_eq!(shown, Some(Show { volume: actual, mute: false, pending: false }));
+            assert_eq!(e.steps().predict(14, Dir::Up), Some(16));
+            assert!(!e.take_steps_dirty());
+        }
+    }
+
+    fn repeat(e: &mut Engine, t: Instant, key: Key, count: u64) -> Option<Show> {
+        (0..count).map(|i| e.handle(Event::Key(key), ms(t, i * 70))).last().unwrap()
+    }
+
+    #[test]
+    fn combined_replies_need_two_runs_and_survive_restart() {
+        let t = Instant::now();
+        let mut e = ready(t, 40);
+        for i in 0..2 {
+            let at = ms(t, i * 3000);
+            repeat(&mut e, at, Key::VolumeDown, 3);
+            let volume = 34 - 6 * i as u8;
+            assert_eq!(e.handle(Event::Report { volume, mute: false }, ms(at, 600)).unwrap().volume, volume);
+            assert_eq!(e.tick(ms(at, 2100)), None);
+            assert!(!e.starved());
+            assert_eq!(e.steps().predict(volume, Dir::Down), (i == 1).then_some(volume - 2));
+        }
+        let mut restarted = ready(t, 28);
+        restarted.steps = Steps::from_text(&e.steps().to_text());
+        assert_eq!(repeat(&mut restarted, t, Key::VolumeDown, 4),
+            Some(Show { volume: 20, mute: false, pending: false }));
+        assert_eq!(restarted.steps().predict(28, Dir::Up), None);
+    }
+
+    #[test]
+    fn interleaved_holds_generalize_across_different_starting_levels() {
+        let t = Instant::now();
+        let mut e = ready(t, 10);
+        for i in 0..2 {
+            let at = ms(t, i * 3000);
+            let start = 10 + i as u8 * 6;
+            repeat(&mut e, at, Key::VolumeUp, 2);
+            e.handle(Event::Report { volume: start + 2, mute: false }, ms(at, 100));
+            e.handle(Event::Key(Key::VolumeUp), ms(at, 140));
+            e.handle(Event::Report { volume: start + 4, mute: false }, ms(at, 200));
+            e.handle(Event::Report { volume: start + 6, mute: false }, ms(at, 300));
+        }
+        assert_eq!(e.steps().predict(22, Dir::Up), Some(24));
+    }
+
+    #[test]
+    fn delayed_individual_reports_learn_nonuniform_steps() {
+        let t = Instant::now();
+        let mut e = ready(t, 10);
+        for i in 0..2 {
+            let at = ms(t, i * 3000);
+            e.handle(Event::Report { volume: 10, mute: false }, at);
+            repeat(&mut e, at, Key::VolumeUp, 3);
+            for (j, volume) in [12, 12, 13, 16].into_iter().enumerate() {
+                e.handle(Event::Report { volume, mute: false }, ms(at, 500 + j as u64 * 70));
+            }
+            assert!(e.next_deadline(ms(at, 800)).is_none());
+        }
+        assert_eq!(e.steps().predict(10, Dir::Up), Some(12));
+        assert_eq!(e.steps().predict(12, Dir::Up), Some(13));
+        assert_eq!(e.steps().predict(13, Dir::Up), Some(16));
+        assert_eq!(e.steps().predict(16, Dir::Up), None);
+    }
+
+    #[test]
+    fn long_hold_with_partial_replies_never_flashes_earlier_levels() {
+        let t = Instant::now();
+        let mut e = ready(t, 10);
+        e.steps = Steps::from_text("run up 2 2");
+        assert_eq!(repeat(&mut e, t, Key::VolumeUp, 30).unwrap().volume, 70);
+        for (i, volume) in [20, 20, 48, 70].into_iter().enumerate() {
+            assert_eq!(e.handle(Event::Report { volume, mute: false }, ms(t, 2200 + i as u64 * 90)), None);
+        }
+        assert_eq!(e.volume, Some(70));
+        assert!(e.presses.is_empty());
+        assert!(e.next_deadline(ms(t, 2600)).is_none());
+    }
+
+    #[test]
+    fn missed_suffix_corrects_screen_without_training_a_smaller_step() {
+        let t = Instant::now();
+        let mut e = ready(t, 10);
+        e.steps = Steps::from_text("run up 2 2");
+        repeat(&mut e, t, Key::VolumeUp, 4);
+        assert_eq!(e.handle(Event::Report { volume: 14, mute: false }, ms(t, 500)), None);
+        assert_eq!(e.tick(ms(t, 2000)).unwrap().volume, 14);
+        assert!(!e.take_steps_dirty());
+        assert!(e.volume_stale);
+    }
+
+    #[test]
+    fn ambiguous_or_clipped_totals_do_not_train() {
+        for (start, end) in [(10, 15), (94, 100), (10, 8)] {
+            let t = Instant::now();
+            let mut e = ready(t, start);
+            repeat(&mut e, t, Key::VolumeUp, 3);
+            e.handle(Event::Report { volume: end, mute: false }, ms(t, 500));
+            e.tick(ms(t, 2000));
+            assert!(e.steps().is_empty());
+        }
+    }
+
+    #[test]
+    fn reversing_or_muting_cancels_run_learning() {
+        for key in [Key::VolumeDown, Key::Mute] {
+            let t = Instant::now();
+            let mut e = ready(t, 10);
+            repeat(&mut e, t, Key::VolumeUp, 2);
+            e.handle(Event::Key(key), ms(t, 200));
+            e.handle(Event::Report { volume: 16, mute: false }, ms(t, 500));
+            e.tick(ms(t, 2000));
+            assert!(e.steps().is_empty());
+        }
+    }
+}

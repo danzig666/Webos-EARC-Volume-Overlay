@@ -77,6 +77,11 @@ sees the TV's volume key presses and the soundbar's volume reports, and only
 reads: nothing is sent to the soundbar. The overlay itself is a web app that
 stays loaded but hidden between uses, so it appears without a start-up delay.
 
+- When you hold a volume button or tap repeatedly, the watcher counts the
+  repeat events in the CEC log. It learns individual steps when each press
+  gets a reply. For combined replies it waits for two consistent runs before
+  using their average step. A combined reply alone cannot reveal uneven steps
+  or repeats that the TV did not log.
 - Learned volume steps are stored per soundbar in `/var/lib/earc-volume-steps`.
 - On TVs without a usable CEC log, it falls back to the volume webOS stored
   from the soundbar's last report.
